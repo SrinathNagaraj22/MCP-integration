@@ -1,0 +1,7 @@
+Software Test Engineer
+
+We are looking for a Software Test Engineer with 3+ years of experience.
+Required skills: Java, Selenium WebDriver, TestNG, Maven and Jenkins.
+Strong experience in automation testing, manual testing, regression testing,
+functional testing and integration testing.
+Experience working in Agile Scrum environments is preferred.

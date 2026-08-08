@@ -1,0 +1,6 @@
+Full Stack Developer
+
+We are looking for a Full Stack Developer with 3+ years of experience.
+Required skills: JavaScript, React, Node.js, Express.js and MongoDB.
+Experience with REST APIs, HTML, CSS and Git is required.
+Knowledge of cloud deployment and Docker is preferred.

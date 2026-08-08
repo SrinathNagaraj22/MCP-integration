@@ -1,0 +1,6 @@
+Java Backend Developer
+
+We are looking for a Java Backend Developer with 2+ years of experience.
+Required skills: Java, Spring Boot, REST APIs, SQL and Git.
+Experience with microservices, Hibernate, JPA and Docker is preferred.
+The candidate should have strong problem-solving and debugging skills.

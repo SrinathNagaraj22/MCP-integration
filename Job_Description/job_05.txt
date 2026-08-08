@@ -1,0 +1,7 @@
+Software Engineer
+
+We are looking for a Software Engineer with 2+ years of experience.
+Required skills: Java, Python, SQL and Git.
+Experience with REST APIs, databases, data structures and algorithms
+is required.
+Knowledge of Docker, cloud technologies and distributed systems is preferred.
