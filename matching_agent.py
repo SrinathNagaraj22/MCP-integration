@@ -1,1526 +1,1591 @@
-from typing import TypedDict, List, Dict, Any
-from langgraph.graph import StateGraph, START, END
-from search import semantic_search
+import asyncio
+import json
+import os
 import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 
 # ============================================================
-# AGENT STATE
+# CONFIGURATION
 # ============================================================
 
-class AgentState(TypedDict):
-    conversation_history: List[Dict[str, str]]
-    job_description: str
-    job_requirements: Dict[str, Any]
-    candidate_shortlist: List[Dict[str, Any]]
-    candidate_reasoning: Dict[str, str]
-    user_feedback: str
-    screening_round: int
-    final_recommendations: List[Dict[str, Any]]
+BASE_DIR = Path(__file__).parent.resolve()
+
+SERVER_FILE = BASE_DIR / "filesystem_mcp_server.py"
+RESUME_DIR = BASE_DIR / "Resume"
+JOB_DIR = BASE_DIR / "Job_Description"
+
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".txt",
+    ".md",
+    ".csv",
+    ".json",
+}
 
 
 # ============================================================
-# AVAILABLE SKILLS
+# DISPLAY
 # ============================================================
 
-POSSIBLE_SKILLS = [
+def print_header(title: str):
+    print()
+    print("=" * 60)
+    print(f"       {title}")
+    print("=" * 60)
+
+
+def print_error(message: str):
+    print()
+    print(f"[ERROR] {message}")
+
+
+# ============================================================
+# MCP SERVER PARAMETERS
+# ============================================================
+
+def get_server_params() -> StdioServerParameters:
+    """
+    Start filesystem_mcp_server.py using the same Python
+    interpreter that is running this agent.
+    """
+
+    return StdioServerParameters(
+        command=sys.executable,
+        args=[str(SERVER_FILE)],
+        env=dict(os.environ),
+    )
+
+
+# ============================================================
+# MCP RESULT HANDLING
+# ============================================================
+
+def extract_text_from_mcp_result(result: Any) -> str:
+    """
+    Safely extract text from MCP CallToolResult.
+
+    Works with different MCP SDK result representations.
+    """
+
+    if result is None:
+        return ""
+
+    # MCP CallToolResult
+    content = getattr(result, "content", None)
+
+    if content is not None:
+        parts = []
+
+        for item in content:
+
+            text = getattr(item, "text", None)
+
+            if text is not None:
+                parts.append(str(text))
+            else:
+                # Some SDK versions may expose content differently.
+                if isinstance(item, dict):
+                    if "text" in item:
+                        parts.append(str(item["text"]))
+                    else:
+                        parts.append(json.dumps(item, default=str))
+                else:
+                    parts.append(str(item))
+
+        return "\n".join(parts)
+
+    # Direct string
+    if isinstance(result, str):
+        return result
+
+    # Direct dictionary
+    if isinstance(result, dict):
+        return json.dumps(result, default=str)
+
+    return str(result)
+
+
+def parse_mcp_json(result: Any) -> dict[str, Any]:
+    """
+    Convert MCP result into dictionary.
+    """
+
+    text = extract_text_from_mcp_result(result)
+
+    if not text:
+        return {}
+
+    try:
+        data = json.loads(text)
+
+        if isinstance(data, dict):
+            return data
+
+        return {
+            "data": data
+        }
+
+    except json.JSONDecodeError:
+
+        return {
+            "success": False,
+            "raw": text
+        }
+
+
+# ============================================================
+# JOB DESCRIPTION
+# ============================================================
+
+def load_job_descriptions() -> list[Path]:
+
+    if not JOB_DIR.exists():
+        return []
+
+    files = [
+        path
+        for path in JOB_DIR.iterdir()
+        if (
+            path.is_file()
+            and path.suffix.lower() in {".txt", ".md"}
+        )
+    ]
+
+    return sorted(
+        files,
+        key=lambda p: p.name.lower()
+    )
+
+
+def load_job_description_from_file(path: Path) -> str:
+
+    try:
+        return path.read_text(
+            encoding="utf-8",
+            errors="replace"
+        )
+
+    except Exception as e:
+
+        print_error(
+            f"Unable to read {path.name}: {e}"
+        )
+
+        return ""
+
+
+def get_job_description() -> str:
+
+    print_header("JOB DESCRIPTION INPUT")
+
+    job_files = load_job_descriptions()
+
+    if job_files:
+
+        print("Available Job Descriptions:\n")
+
+        for index, path in enumerate(
+            job_files,
+            start=1
+        ):
+            print(
+                f"  [{index}] {path.name}"
+            )
+
+        print()
+
+        choice = input(
+            "Enter JD number or press ENTER for first JD: "
+        ).strip()
+
+        if not choice:
+
+            selected = job_files[0]
+
+        else:
+
+            try:
+
+                number = int(choice)
+
+                if (
+                    number < 1
+                    or number > len(job_files)
+                ):
+                    print(
+                        "Invalid selection. "
+                        "Using first JD."
+                    )
+
+                    selected = job_files[0]
+
+                else:
+                    selected = job_files[number - 1]
+
+            except ValueError:
+
+                print(
+                    "Invalid selection. "
+                    "Using first JD."
+                )
+
+                selected = job_files[0]
+
+        content = load_job_description_from_file(
+            selected
+        )
+
+        if content.strip():
+
+            print(
+                f"\nUsing Job Description: "
+                f"{selected.name}"
+            )
+
+            return content
+
+    print(
+        "\nNo usable JD file found."
+    )
+
+    print(
+        "Paste the Job Description below."
+    )
+
+    print(
+        "Type END on a new line when finished.\n"
+    )
+
+    lines = []
+
+    while True:
+
+        try:
+            line = input()
+
+        except EOFError:
+            break
+
+        if line.strip() == "END":
+            break
+
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# SKILLS
+# ============================================================
+
+COMMON_SKILLS = [
     "java",
     "python",
     "javascript",
+    "typescript",
     "react",
+    "angular",
     "node.js",
+    "node",
     "spring boot",
-    "selenium",
-    "selenium webdriver",
-    "testng",
-    "maven",
+    "springboot",
+    "spring",
+    "sql",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "docker",
+    "kubernetes",
+    "aws",
+    "azure",
+    "gcp",
+    "git",
+    "github",
     "jenkins",
+    "maven",
+    "gradle",
+    "selenium webdriver",
+    "selenium",
+    "testng",
+    "junit",
     "manual testing",
     "automation testing",
     "regression testing",
     "functional testing",
     "integration testing",
+    "api testing",
+    "rest api",
+    "rest",
+    "microservices",
     "agile",
-    "scrum"
+    "scrum",
+    "ci/cd",
+    "cicd",
+    "html",
+    "css",
+    "tailwind",
+    "redux",
+    "express",
+    "kotlin",
+    "c++",
+    "c",
 ]
 
 
-# ============================================================
-# NODE 1 - PARSE JOB DESCRIPTION
-# ============================================================
+def normalize_text(text: str) -> str:
 
-def parse_jd(state: AgentState):
-
-    print("\n[1] Parsing Job Description...")
-    print("Job Description received successfully.")
-
-    state["conversation_history"].append({
-        "role": "agent",
-        "message": "Job description parsed successfully."
-    })
-
-    return state
+    return re.sub(
+        r"\s+",
+        " ",
+        text.lower()
+    ).strip()
 
 
-# ============================================================
-# NODE 2 - EXTRACT REQUIREMENTS
-# ============================================================
+def extract_experience(text: str) -> float:
 
-def extract_requirements(state: AgentState):
-
-    print("\n[2] Extracting Requirements...")
-
-    jd = state["job_description"]
-    jd_lower = jd.lower()
-
-    requirements = {
-        "must_have": [],
-        "nice_to_have": [],
-        "experience": None
-    }
-
-    # --------------------------------------------------------
-    # EXPERIENCE
-    # --------------------------------------------------------
-
-    experience_match = re.search(
-        r"(\d+(?:\.\d+)?)\s*\+?\s*years?",
-        jd_lower
-    )
-
-    if experience_match:
-
-        requirements["experience"] = float(
-            experience_match.group(1)
-        )
-
-    # --------------------------------------------------------
-    # NICE-TO-HAVE SECTION
-    # --------------------------------------------------------
-
-    nice_to_have_section = ""
-
-    preferred_match = re.search(
-        r"(preferred|nice to have|nice-to-have)",
-        jd_lower
-    )
-
-    if preferred_match:
-
-        nice_to_have_section = jd_lower[
-            preferred_match.start():
-        ]
-
-    # --------------------------------------------------------
-    # EXTRACT SKILLS
-    # --------------------------------------------------------
-
-    for skill in POSSIBLE_SKILLS:
-
-        if skill in jd_lower:
-
-            if skill in ["agile", "scrum"]:
-
-                requirements["nice_to_have"].append(
-                    skill
-                )
-
-            elif (
-                nice_to_have_section
-                and skill in nice_to_have_section
-            ):
-
-                requirements["nice_to_have"].append(
-                    skill
-                )
-
-            else:
-
-                requirements["must_have"].append(
-                    skill
-                )
-
-    state["job_requirements"] = requirements
-
-    print("Requirements extracted:")
-    print(requirements)
-
-    return state
-
-
-# ============================================================
-# HELPER - EXTRACT EXPERIENCE
-# ============================================================
-
-def extract_experience(text):
-
-    text_lower = text.lower()
+    text_lower = normalize_text(text)
 
     patterns = [
-        r"around\s+(\d+(?:\.\d+)?)\s*years?",
+
         r"(\d+(?:\.\d+)?)\s*\+?\s*years?\s+of\s+experience",
-        r"(\d+(?:\.\d+)?)\s*years?\s+experience",
-        r"(\d+(?:\.\d+)?)\s*years?"
+
+        r"minimum\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*\+?\s*years?",
+
+        r"(\d+(?:\.\d+)?)\s*\+?\s*years?\s+experience",
+
     ]
+
+    values = []
 
     for pattern in patterns:
 
-        match = re.search(
+        for match in re.finditer(
             pattern,
             text_lower
-        )
-
-        if match:
+        ):
 
             try:
-                return float(
+                values.append(
+                    float(match.group(1))
+                )
+
+            except Exception:
+                pass
+
+    return max(values, default=0.0)
+
+
+def extract_requirements(
+    jd: str
+) -> dict[str, Any]:
+
+    normalized = normalize_text(jd)
+
+    found_skills = []
+
+    for skill in COMMON_SKILLS:
+
+        if skill in normalized:
+
+            found_skills.append(skill)
+
+    # Remove duplicate aliases
+    if (
+        "selenium webdriver" in found_skills
+        and "selenium" in found_skills
+    ):
+        found_skills.remove("selenium")
+
+    if (
+        "spring boot" in found_skills
+        and "spring" in found_skills
+    ):
+        found_skills.remove("spring")
+
+    if "springboot" in found_skills:
+
+        if "spring boot" not in found_skills:
+            found_skills.append("spring boot")
+
+        if "spring" in found_skills:
+            found_skills.remove("spring")
+
+        found_skills.remove("springboot")
+
+    must_have = []
+    nice_to_have = []
+
+    lines = [
+        line.strip()
+        for line in jd.splitlines()
+        if line.strip()
+    ]
+
+    section = ""
+
+    for line in lines:
+
+        lower = line.lower()
+
+        if any(
+            keyword in lower
+            for keyword in [
+                "must have",
+                "must-have",
+                "required skills",
+                "required qualification",
+                "requirements",
+                "mandatory",
+            ]
+        ):
+
+            section = "must"
+
+        elif any(
+            keyword in lower
+            for keyword in [
+                "nice to have",
+                "nice-to-have",
+                "preferred",
+                "good to have",
+            ]
+        ):
+
+            section = "nice"
+
+        for skill in found_skills:
+
+            if skill in lower:
+
+                if (
+                    section == "must"
+                    and skill not in must_have
+                ):
+                    must_have.append(skill)
+
+                elif (
+                    section == "nice"
+                    and skill not in nice_to_have
+                ):
+                    nice_to_have.append(skill)
+
+    # If JD does not explicitly classify skills,
+    # use all detected skills as useful requirements.
+    if not must_have and not nice_to_have:
+
+        nice_to_have = found_skills.copy()
+
+    must_have = list(
+        dict.fromkeys(must_have)
+    )
+
+    nice_to_have = [
+        skill
+        for skill in dict.fromkeys(nice_to_have)
+        if skill not in must_have
+    ]
+
+    return {
+        "must_have": must_have,
+        "nice_to_have": nice_to_have,
+        "experience": extract_experience(jd),
+    }
+
+
+# ============================================================
+# CANDIDATE HELPERS
+# ============================================================
+
+def candidate_name_from_file(
+    file_name: str
+) -> str:
+
+    name = Path(file_name).stem
+
+    name = re.sub(
+        r"^\d+[_\-\s]*",
+        "",
+        name
+    )
+
+    return (
+        name
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+    )
+
+
+def detect_candidate_experience(
+    content: str
+) -> float:
+
+    normalized = normalize_text(content)
+
+    patterns = [
+        r"(\d+(?:\.\d+)?)\s*\+?\s*years?\s+(?:of\s+)?experience",
+        r"(\d+(?:\.\d+)?)\s*\+?\s*years?\s+in",
+        r"experience\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*\+?\s*years?",
+    ]
+
+    values = []
+
+    for pattern in patterns:
+
+        for match in re.finditer(
+            pattern,
+            normalized
+        ):
+
+            try:
+
+                value = float(
                     match.group(1)
                 )
 
-            except ValueError:
+                if 0 <= value <= 50:
+                    values.append(value)
+
+            except Exception:
                 pass
 
-    return 0.0
+    return max(values, default=0.0)
 
 
 # ============================================================
-# NODE 3 - SEARCH RESUMES
+# CANDIDATE SCORING
 # ============================================================
 
-def search_resumes(state: AgentState):
+def calculate_candidate_score(
+    candidate: dict[str, Any],
+    requirements: dict[str, Any]
+) -> dict[str, Any]:
 
-    print("\n[3] Searching Resumes...")
-
-    requirements = state["job_requirements"]
-
-    search_skills = (
-        requirements["must_have"]
-        + requirements["nice_to_have"]
+    content = normalize_text(
+        candidate.get("content", "")
     )
 
-    search_query = " ".join(
-        search_skills
+    must_have = requirements.get(
+        "must_have",
+        []
     )
 
-    if requirements["experience"]:
-
-        search_query += (
-            f" candidate with "
-            f"{requirements['experience']}+ years experience"
-        )
-
-    print("\nRAG Search Query:")
-    print(search_query)
-
-    results = semantic_search(
-        search_query,
-        top_k=20
+    nice_to_have = requirements.get(
+        "nice_to_have",
+        []
     )
 
-    candidates = []
+    matched_must = []
+    missing_must = []
 
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
-    distances = results["distances"][0]
+    for skill in must_have:
+
+        if skill in content:
+            matched_must.append(skill)
+
+        else:
+            missing_must.append(skill)
+
+    matched_nice = []
+
+    for skill in nice_to_have:
+
+        if skill in content:
+            matched_nice.append(skill)
 
     # --------------------------------------------------------
-    # DEDUPLICATE RESUME CHUNKS
+    # MUST HAVE = 60 points
     # --------------------------------------------------------
 
-    seen_candidates = set()
+    if must_have:
 
-    for i in range(len(documents)):
+        must_score = (
+            len(matched_must)
+            / len(must_have)
+        ) * 60
 
-        metadata = metadatas[i]
+    else:
 
-        candidate_name = metadata.get(
-            "candidate_name",
-            "Unknown"
+        must_score = 0
+
+    # --------------------------------------------------------
+    # NICE TO HAVE = 25 points
+    # --------------------------------------------------------
+
+    if nice_to_have:
+
+        nice_score = (
+            len(matched_nice)
+            / len(nice_to_have)
+        ) * 25
+
+    else:
+
+        nice_score = 0
+
+    # --------------------------------------------------------
+    # EXPERIENCE = 15 points
+    # --------------------------------------------------------
+
+    required_exp = float(
+        requirements.get(
+            "experience",
+            0
         )
+    )
 
-        resume_path = metadata.get(
-            "resume_path",
+    candidate_exp = detect_candidate_experience(
+        content
+    )
+
+    if required_exp <= 0:
+
+        experience_score = 15
+
+    elif candidate_exp >= required_exp:
+
+        experience_score = 15
+
+    elif candidate_exp > 0:
+
+        experience_score = (
+            candidate_exp / required_exp
+        ) * 15
+
+    else:
+
+        experience_score = 0
+
+    # --------------------------------------------------------
+    # ROLE RELEVANCE BONUS
+    # --------------------------------------------------------
+
+    role_keywords = [
+        "software engineer",
+        "software developer",
+        "developer",
+        "backend",
+        "frontend",
+        "full stack",
+        "fullstack",
+        "qa",
+        "tester",
+        "automation",
+    ]
+
+    role_matches = sum(
+        1
+        for keyword in role_keywords
+        if keyword in content
+    )
+
+    role_bonus = min(
+        role_matches * 1.0,
+        5
+    )
+
+    total_score = min(
+        100,
+        must_score
+        + nice_score
+        + experience_score
+        + role_bonus
+    )
+
+    return {
+
+        "name": candidate_name_from_file(
+            candidate.get("file", "")
+        ),
+
+        "file": candidate.get(
+            "file",
             ""
+        ),
+
+        "score": round(
+            total_score,
+            2
+        ),
+
+        "candidate_experience": candidate_exp,
+
+        "matched_must_have": matched_must,
+
+        "missing_must_have": missing_must,
+
+        "matched_nice_to_have": matched_nice,
+
+        "content_length": len(content),
+    }
+
+
+# ============================================================
+# MCP TOOL NAME EXTRACTION
+# ============================================================
+
+def get_tool_name(tool_item: Any) -> str:
+
+    # Normal MCP Tool object
+    name = getattr(
+        tool_item,
+        "name",
+        None
+    )
+
+    if name:
+        return str(name)
+
+    # Dictionary representation
+    if isinstance(
+        tool_item,
+        dict
+    ):
+
+        if "name" in tool_item:
+            return str(
+                tool_item["name"]
+            )
+
+    # Tuple/list representation
+    if isinstance(
+        tool_item,
+        (tuple, list)
+    ):
+
+        if len(tool_item) > 0:
+
+            first = tool_item[0]
+
+            name = getattr(
+                first,
+                "name",
+                None
+            )
+
+            if name:
+                return str(name)
+
+            if isinstance(
+                first,
+                dict
+            ) and "name" in first:
+
+                return str(
+                    first["name"]
+                )
+
+            return str(first)
+
+    return str(tool_item)
+
+
+def get_tool_description(
+    tool_item: Any
+) -> str:
+
+    description = getattr(
+        tool_item,
+        "description",
+        None
+    )
+
+    if description:
+        return str(description)
+
+    if isinstance(
+        tool_item,
+        dict
+    ):
+
+        return str(
+            tool_item.get(
+                "description",
+                ""
+            )
         )
 
-        candidate_id = resume_path.lower()
+    if isinstance(
+        tool_item,
+        (tuple, list)
+    ):
 
-        if not candidate_id:
+        if len(tool_item) > 1:
 
-            candidate_id = candidate_name.lower()
+            second = tool_item[1]
 
-        if candidate_id in seen_candidates:
-            continue
+            if isinstance(
+                second,
+                str
+            ):
+                return second
 
-        seen_candidates.add(candidate_id)
+            description = getattr(
+                second,
+                "description",
+                None
+            )
 
-        resume_text = documents[i]
+            if description:
+                return str(
+                    description
+                )
 
-        candidate = {
-            "candidate_id": candidate_id,
-            "candidate_name": candidate_name,
-            "resume_path": resume_path,
-            "section": metadata.get(
-                "section",
-                ""
-            ),
-            "experience_years": extract_experience(
-                resume_text
-            ),
-            "skills": metadata.get(
-                "skills",
-                []
-            ),
-            "distance": distances[i],
-            "text": resume_text
-        }
+    return ""
 
-        candidates.append(candidate)
 
-    state["candidate_shortlist"] = candidates
+# ============================================================
+# MCP CONNECTION
+# ============================================================
+
+async def connect_mcp():
+
+    server_params = get_server_params()
+
+    return stdio_client(
+        server_params
+    )
+
+
+# ============================================================
+# SHOW MCP INFORMATION
+# ============================================================
+
+async def show_mcp_information(
+    session: ClientSession
+):
+
+    print_header(
+        "MCP SERVER INFORMATION"
+    )
+
+    tools_result = await session.list_tools()
+
+    tools = getattr(
+        tools_result,
+        "tools",
+        []
+    )
 
     print(
-        f"\nRetrieved {len(candidates)} unique candidates."
+        "\nDiscovered MCP Tools:"
     )
 
-    return state
+    if not tools:
 
-
-# ============================================================
-# NODE 4 - RANK CANDIDATES
-# ============================================================
-
-def rank_candidates(state: AgentState):
-
-    print("\n[4] Ranking Candidates...")
-
-    candidates = state["candidate_shortlist"]
-    requirements = state["job_requirements"]
-
-    required_skills = requirements["must_have"]
-    nice_to_have = requirements["nice_to_have"]
-
-    required_experience = requirements.get(
-        "experience"
-    )
-
-    for candidate in candidates:
-
-        resume_text = candidate.get(
-            "text",
-            ""
-        ).lower()
-
-        # ----------------------------------------------------
-        # MUST-HAVE MATCHES
-        # ----------------------------------------------------
-
-        matched_skills = []
-
-        for skill in required_skills:
-
-            if skill.lower() in resume_text:
-
-                matched_skills.append(
-                    skill
-                )
-
-        candidate["matched_skills"] = sorted(
-            set(matched_skills)
+        print(
+            "  No tools discovered."
         )
 
-        # ----------------------------------------------------
-        # NICE-TO-HAVE MATCHES
-        # ----------------------------------------------------
+    else:
 
-        matched_nice_to_have = []
+        for tool_item in tools:
 
-        for skill in nice_to_have:
+            name = get_tool_name(
+                tool_item
+            )
 
-            if skill.lower() in resume_text:
+            description = get_tool_description(
+                tool_item
+            )
 
-                matched_nice_to_have.append(
-                    skill
-                )
+            print(
+                f"  - {name}: "
+                f"{description or 'No description'}"
+            )
 
-        candidate[
-            "matched_nice_to_have"
-        ] = sorted(
-            set(matched_nice_to_have)
+    # --------------------------------------------------------
+    # RESOURCES
+    # --------------------------------------------------------
+
+    try:
+
+        resources_result = (
+            await session.list_resources()
         )
 
-        # ----------------------------------------------------
-        # SKILL SCORE
-        # ----------------------------------------------------
+        resources = getattr(
+            resources_result,
+            "resources",
+            []
+        )
 
-        if required_skills:
+        print(
+            "\nDiscovered MCP Resources:"
+        )
 
-            skill_score = (
-                len(candidate["matched_skills"])
-                / len(required_skills)
-            ) * 100
+        if not resources:
+
+            print(
+                "  - None"
+            )
 
         else:
 
-            skill_score = 100
+            for resource_item in resources:
 
-        # ----------------------------------------------------
-        # NICE-TO-HAVE SCORE
-        # ----------------------------------------------------
+                uri = getattr(
+                    resource_item,
+                    "uri",
+                    None
+                )
 
-        if nice_to_have:
+                name = getattr(
+                    resource_item,
+                    "name",
+                    None
+                )
 
-            nice_score = (
-                len(
+                if uri:
+
+                    if name:
+                        print(
+                            f"  - {uri} ({name})"
+                        )
+
+                    else:
+                        print(
+                            f"  - {uri}"
+                        )
+
+    except Exception as e:
+
+        print(
+            f"\nResource discovery skipped: {e}"
+        )
+
+    print(
+        "\nMCP connection successful."
+    )
+
+
+# ============================================================
+# MCP RESUME RETRIEVAL
+# ============================================================
+
+async def retrieve_resumes(
+    session: ClientSession
+) -> list[dict[str, Any]]:
+
+    print_header(
+        "MCP RESUME RETRIEVAL"
+    )
+
+    # --------------------------------------------------------
+    # LIST FILES
+    # --------------------------------------------------------
+
+    print(
+        "\nCalling MCP tool: list_files"
+    )
+
+    result = await session.call_tool(
+        "list_files",
+        {
+            "directory": ""
+        }
+    )
+
+    data = parse_mcp_json(
+        result
+    )
+
+    if not data.get(
+        "success",
+        False
+    ):
+
+        print_error(
+            "list_files failed: "
+            + str(
+                data.get(
+                    "error",
+                    data
+                )
+            )
+        )
+
+        return []
+
+    files = data.get(
+        "files",
+        []
+    )
+
+    print(
+        f"MCP discovered {len(files)} file(s)."
+    )
+
+    # --------------------------------------------------------
+    # FILTER RESUMES
+    # --------------------------------------------------------
+
+    resume_files = []
+
+    for file_info in files:
+
+        extension = str(
+            file_info.get(
+                "extension",
+                ""
+            )
+        ).lower()
+
+        if extension in SUPPORTED_EXTENSIONS:
+
+            resume_files.append(
+                file_info
+            )
+
+    print(
+        f"Supported resume files: "
+        f"{len(resume_files)}"
+    )
+
+    if not resume_files:
+
+        print()
+        print(
+            "No supported resume files found."
+        )
+
+        print(
+            f"Expected folder:\n{RESUME_DIR}"
+        )
+
+        return []
+
+    # --------------------------------------------------------
+    # DISPLAY FILES
+    # --------------------------------------------------------
+
+    print(
+        "\nResume files:"
+    )
+
+    for index, file_info in enumerate(
+        resume_files,
+        start=1
+    ):
+
+        print(
+            f"  {index}. "
+            f"{file_info.get('path', '')}"
+        )
+
+    # --------------------------------------------------------
+    # BATCH PROCESS
+    # --------------------------------------------------------
+
+    file_paths = [
+        file_info.get(
+            "path",
+            ""
+        )
+        for file_info in resume_files
+    ]
+
+    print(
+        "\nCalling MCP tool: batch_process"
+    )
+
+    batch_result = await session.call_tool(
+        "batch_process",
+        {
+            "files": file_paths
+        }
+    )
+
+    batch_data = parse_mcp_json(
+        batch_result
+    )
+
+    if not batch_data.get(
+        "success",
+        False
+    ):
+
+        print_error(
+            "batch_process failed: "
+            + str(
+                batch_data.get(
+                    "error",
+                    batch_data
+                )
+            )
+        )
+
+        return []
+
+    candidates = []
+
+    results = batch_data.get(
+        "results",
+        []
+    )
+
+    for item in results:
+
+        if not item.get(
+            "success",
+            False
+        ):
+            continue
+
+        content = item.get(
+            "content",
+            ""
+        )
+
+        if not content.strip():
+            continue
+
+        candidates.append(
+            {
+                "file": item.get(
+                    "file",
+                    ""
+                ),
+
+                "extension": item.get(
+                    "extension",
+                    ""
+                ),
+
+                "size": item.get(
+                    "size",
+                    0
+                ),
+
+                "content": content,
+            }
+        )
+
+    print(
+        f"\nSuccessfully retrieved "
+        f"{len(candidates)} resume(s) through MCP."
+    )
+
+    return candidates
+
+
+# ============================================================
+# RANKING
+# ============================================================
+
+def rank_candidates(
+    candidates: list[dict[str, Any]],
+    requirements: dict[str, Any]
+) -> list[dict[str, Any]]:
+
+    ranked = []
+
+    for candidate in candidates:
+
+        score = calculate_candidate_score(
+            candidate,
+            requirements
+        )
+
+        ranked.append(
+            score
+        )
+
+    ranked.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return ranked
+
+
+# ============================================================
+# RESULTS
+# ============================================================
+
+def display_results(
+    ranked: list[dict[str, Any]],
+    requirements: dict[str, Any]
+):
+
+    print_header(
+        "FINAL CANDIDATE RESULTS"
+    )
+
+    if not ranked:
+
+        print(
+            "\nNo candidates found."
+        )
+
+        return
+
+    print(
+        f"\nTotal candidates: "
+        f"{len(ranked)}"
+    )
+
+    print(
+        f"Required experience: "
+        f"{requirements.get('experience', 0)} years"
+    )
+
+    print(
+        "\nRequired skills: "
+        + (
+            ", ".join(
+                requirements.get(
+                    "must_have",
+                    []
+                )
+            )
+            or "None explicitly identified"
+        )
+    )
+
+    print(
+        "\nPreferred skills: "
+        + (
+            ", ".join(
+                requirements.get(
+                    "nice_to_have",
+                    []
+                )
+            )
+            or "None"
+        )
+    )
+
+    for index, candidate in enumerate(
+        ranked,
+        start=1
+    ):
+
+        print()
+        print(
+            "-" * 70
+        )
+
+        print(
+            f"#{index} "
+            f"{candidate['name']}"
+        )
+
+        print(
+            f"Score: "
+            f"{candidate['score']:.2f}/100"
+        )
+
+        print(
+            f"Resume: "
+            f"{candidate['file']}"
+        )
+
+        print(
+            f"Experience detected: "
+            f"{candidate['candidate_experience']} years"
+        )
+
+        if candidate[
+            "matched_must_have"
+        ]:
+
+            print(
+                "Matched required: "
+                + ", ".join(
+                    candidate[
+                        "matched_must_have"
+                    ]
+                )
+            )
+
+        if candidate[
+            "missing_must_have"
+        ]:
+
+            print(
+                "Missing required: "
+                + ", ".join(
+                    candidate[
+                        "missing_must_have"
+                    ]
+                )
+            )
+
+        if candidate[
+            "matched_nice_to_have"
+        ]:
+
+            print(
+                "Matched preferred: "
+                + ", ".join(
                     candidate[
                         "matched_nice_to_have"
                     ]
                 )
-                / len(nice_to_have)
-            ) * 100
+            )
 
-        else:
-
-            nice_score = 0
-
-        # ----------------------------------------------------
-        # EXPERIENCE SCORE
-        # ----------------------------------------------------
-
-        candidate_experience = candidate.get(
-            "experience_years",
-            0
-        )
-
-        if required_experience:
-
-            if candidate_experience >= required_experience:
-
-                experience_score = 100
-
-            elif candidate_experience > 0:
-
-                experience_score = (
-                    candidate_experience
-                    / required_experience
-                ) * 100
-
-            else:
-
-                experience_score = 0
-
-        else:
-
-            experience_score = 100
-
-        # ----------------------------------------------------
-        # RAG SCORE
-        # ----------------------------------------------------
-
-        distance = candidate.get(
-            "distance",
-            1
-        )
-
-        rag_score = max(
-            0,
-            100 - (distance * 50)
-        )
-
-        # ----------------------------------------------------
-        # FINAL SCORE
-        # ----------------------------------------------------
-
-        final_score = (
-            skill_score * 0.45
-            + experience_score * 0.30
-            + rag_score * 0.15
-            + nice_score * 0.10
-        )
-
-        candidate["skill_score"] = round(
-            skill_score,
-            2
-        )
-
-        candidate["nice_score"] = round(
-            nice_score,
-            2
-        )
-
-        candidate["experience_score"] = round(
-            experience_score,
-            2
-        )
-
-        candidate["rag_score"] = round(
-            rag_score,
-            2
-        )
-
-        candidate["match_score"] = round(
-            final_score,
-            2
-        )
-
-        # ----------------------------------------------------
-        # STRENGTHS
-        # ----------------------------------------------------
-
-        candidate["strengths"] = (
-            candidate["matched_skills"]
-            + candidate["matched_nice_to_have"]
-        )
-
-        # ----------------------------------------------------
-        # GAPS
-        # ----------------------------------------------------
-
-        candidate["gaps"] = [
-            skill
-            for skill in required_skills
-            if skill not in candidate[
-                "matched_skills"
-            ]
-        ]
-
-    # --------------------------------------------------------
-    # SORT
-    # --------------------------------------------------------
-
-    candidates.sort(
-        key=lambda candidate:
-        candidate["match_score"],
-        reverse=True
+    print()
+    print(
+        "=" * 70
     )
 
-    state["candidate_shortlist"] = candidates
-
-    print("\nCandidates ranked successfully.")
+    print(
+        "\nTOP RECOMMENDATIONS"
+    )
 
     for index, candidate in enumerate(
-        candidates[:10],
+        ranked[:5],
         start=1
     ):
 
         print(
             f"{index}. "
-            f"{candidate['candidate_name']} - "
-            f"{candidate['match_score']}%"
+            f"{candidate['name']} "
+            f"— "
+            f"{candidate['score']:.2f}%"
         )
-
-        print(
-            f"   Skills matched: "
-            f"{candidate['matched_skills']}"
-        )
-
-        print(
-            f"   Experience: "
-            f"{candidate['experience_years']} years"
-        )
-
-    return state
 
 
 # ============================================================
-# NODE 5 - GENERATE REPORT
+# MAIN
 # ============================================================
 
-def generate_report(state: AgentState):
-
-    print("\n[5] Generating Match Report...")
-
-    candidates = state["candidate_shortlist"]
-
-    state["candidate_reasoning"] = {}
-
-    for candidate in candidates:
-
-        candidate_id = candidate.get(
-            "candidate_id",
-            candidate["candidate_name"]
-        )
-
-        matched_skills = candidate.get(
-            "matched_skills",
-            []
-        )
-
-        matched_nice = candidate.get(
-            "matched_nice_to_have",
-            []
-        )
-
-        gaps = candidate.get(
-            "gaps",
-            []
-        )
-
-        match_score = candidate.get(
-            "match_score",
-            0
-        )
-
-        experience = candidate.get(
-            "experience_years",
-            0
-        )
-
-        reasoning = (
-            f"Match score: {match_score}%. "
-            f"Must-have skills matched: "
-            f"{', '.join(matched_skills) if matched_skills else 'None'}. "
-            f"Nice-to-have skills matched: "
-            f"{', '.join(matched_nice) if matched_nice else 'None'}. "
-            f"Gaps: "
-            f"{', '.join(gaps) if gaps else 'None'}. "
-            f"Detected experience: "
-            f"{experience} years."
-        )
-
-        state["candidate_reasoning"][
-            candidate_id
-        ] = reasoning
-
-    return state
-
-
-# ============================================================
-# NODE 6 - HUMAN FEEDBACK LOOP
-# ============================================================
-
-def human_feedback(state: AgentState):
-
-    print("\n[6] Human Feedback Loop")
-
-    print(
-        "\nAgent is ready for conversational feedback."
-    )
-
-    return state
-
-
-# ============================================================
-# MULTI-ROUND SCREENING
-# ============================================================
-
-def multi_round_screening(state: AgentState):
-
-    candidates = state["candidate_shortlist"]
+async def main():
 
     # --------------------------------------------------------
-    # ROUND 1
+    # VALIDATION
     # --------------------------------------------------------
 
-    print(
-        "\n========== ROUND 1: INITIAL SCREEN =========="
-    )
+    if not SERVER_FILE.exists():
 
-    top_10 = candidates[:10]
-
-    print(
-        f"Initial screening completed. "
-        f"Top {len(top_10)} candidates selected."
-    )
-
-    # --------------------------------------------------------
-    # ROUND 2
-    # --------------------------------------------------------
-
-    print(
-        "\n========== ROUND 2: DEEP ANALYSIS =========="
-    )
-
-    for candidate in top_10:
-
-        score = candidate["match_score"]
-
-        if score >= 70:
-
-            candidate["screening_status"] = (
-                "Strong Match"
-            )
-
-        elif score >= 50:
-
-            candidate["screening_status"] = (
-                "Potential Match"
-            )
-
-        else:
-
-            candidate["screening_status"] = (
-                "Weak Match"
-            )
-
-    # --------------------------------------------------------
-    # ROUND 3
-    # --------------------------------------------------------
-
-    print(
-        "\n========== ROUND 3: FINAL RECOMMENDATION =========="
-    )
-
-    recommendations = []
-
-    for candidate in top_10[:5]:
-
-        score = candidate["match_score"]
-
-        experience = candidate[
-            "experience_years"
-        ]
-
-        if (
-            score >= 70
-            and experience >= state[
-                "job_requirements"
-            ].get("experience", 0)
-        ):
-
-            recommendation = "HIRE"
-
-        elif score >= 50:
-
-            recommendation = "CONSIDER"
-
-        else:
-
-            recommendation = "NO-HIRE"
-
-        candidate["recommendation"] = (
-            recommendation
-        )
-
-        recommendations.append({
-            "candidate_id":
-                candidate["candidate_id"],
-
-            "candidate_name":
-                candidate["candidate_name"],
-
-            "match_score":
-                score,
-
-            "recommendation":
-                recommendation,
-
-            "strengths":
-                candidate.get(
-                    "strengths",
-                    []
-                ),
-
-            "gaps":
-                candidate.get(
-                    "gaps",
-                    []
-                )
-        })
-
-    state["final_recommendations"] = (
-        recommendations
-    )
-
-    state["screening_round"] = 3
-
-    return state
-
-
-# ============================================================
-# TOOL - COMPARE CANDIDATES
-# ============================================================
-
-def compare_candidates(
-    candidates
-):
-
-    print(
-        "\n========== TOP 3 COMPARISON =========="
-    )
-
-    for index, candidate in enumerate(
-        candidates[:3],
-        start=1
-    ):
-
-        print(
-            f"\n{index}. "
-            f"{candidate['candidate_name']}"
-        )
-
-        print(
-            f"   Match Score: "
-            f"{candidate['match_score']}%"
-        )
-
-        print(
-            f"   Experience: "
-            f"{candidate['experience_years']} years"
-        )
-
-        print(
-            f"   Skills: "
-            f"{candidate['matched_skills']}"
-        )
-
-        print(
-            f"   Gaps: "
-            f"{candidate.get('gaps', [])}"
-        )
-
-    if candidates:
-
-        print(
-            f"\nBest Candidate: "
-            f"{candidates[0]['candidate_name']}"
-        )
-
-
-# ============================================================
-# TOOL - INTERVIEW QUESTIONS
-# ============================================================
-
-def generate_interview_questions(
-    candidate
-):
-
-    name = candidate[
-        "candidate_name"
-    ]
-
-    print(
-        f"\n========== INTERVIEW QUESTIONS FOR "
-        f"{name.upper()} =========="
-    )
-
-    questions = [
-        f"Tell me about your experience and recent projects, {name}.",
-        "How have you used Java in your previous projects?",
-        "Explain your experience with Selenium WebDriver.",
-        "How do you design and maintain a TestNG automation framework?",
-        "How have you used Maven in your testing projects?",
-        "How have you integrated automated tests with Jenkins CI/CD?",
-        "Explain how you approach regression testing.",
-        "What is your approach to functional and integration testing?",
-        "Describe a difficult defect you identified and how you investigated it.",
-        "How have you worked in an Agile Scrum environment?"
-    ]
-
-    for index, question in enumerate(
-        questions,
-        start=1
-    ):
-
-        print(
-            f"\n{index}. {question}"
-        )
-
-    return questions
-
-
-# ============================================================
-# TOOL - EXPLAIN RANKING
-# ============================================================
-
-def explain_ranking(
-    candidates
-):
-
-    if len(candidates) < 2:
-
-        print(
-            "\nNot enough candidates to compare."
+        print_error(
+            f"MCP server not found:\n"
+            f"{SERVER_FILE}"
         )
 
         return
 
-    first = candidates[0]
-    second = candidates[1]
+    if not RESUME_DIR.exists():
 
-    print(
-        f"\n{first['candidate_name']} ranked higher "
-        f"than {second['candidate_name']} because:"
-    )
-
-    print(
-        f"\n{first['candidate_name']}:"
-    )
-
-    print(
-        f"Match Score: "
-        f"{first['match_score']}%"
-    )
-
-    print(
-        f"Skills: "
-        f"{first['matched_skills']}"
-    )
-
-    print(
-        f"Experience: "
-        f"{first['experience_years']} years"
-    )
-
-    print(
-        f"\n{second['candidate_name']}:"
-    )
-
-    print(
-        f"Match Score: "
-        f"{second['match_score']}%"
-    )
-
-    print(
-        f"Skills: "
-        f"{second['matched_skills']}"
-    )
-
-    print(
-        f"Experience: "
-        f"{second['experience_years']} years"
-    )
-
-    print(
-        "\nThe ranking is based on "
-        "skills, experience, nice-to-have requirements "
-        "and RAG relevance."
-    )
-
-
-# ============================================================
-# ITERATIVE REQUIREMENT REFINEMENT
-# ============================================================
-
-def refine_requirements(
-    state,
-    user_query
-):
-
-    query = user_query.lower()
-
-    requirements = state[
-        "job_requirements"
-    ]
-
-    old_requirements = {
-        "must_have":
-            requirements[
-                "must_have"
-            ].copy(),
-
-        "nice_to_have":
-            requirements[
-                "nice_to_have"
-            ].copy(),
-
-        "experience":
-            requirements[
-                "experience"
-            ]
-    }
-
-    # --------------------------------------------------------
-    # EXPERIENCE
-    # --------------------------------------------------------
-
-    experience_match = re.search(
-        r"(\d+(?:\.\d+)?)\s*\+?\s*years?",
-        query
-    )
-
-    if experience_match:
-
-        requirements[
-            "experience"
-        ] = float(
-            experience_match.group(1)
+        print_error(
+            f"Resume directory not found:\n"
+            f"{RESUME_DIR}"
         )
 
-    # --------------------------------------------------------
-    # ADD SKILLS
-    # --------------------------------------------------------
-
-    for skill in POSSIBLE_SKILLS:
-
-        if skill in query:
-
-            if skill not in requirements[
-                "must_have"
-            ]:
-
-                requirements[
-                    "must_have"
-                ].append(skill)
-
-            if skill in requirements[
-                "nice_to_have"
-            ]:
-
-                requirements[
-                    "nice_to_have"
-                ].remove(skill)
-
-    state[
-        "job_requirements"
-    ] = requirements
+        return
 
     # --------------------------------------------------------
-    # SAVE USER FEEDBACK
+    # ONE MCP CONNECTION FOR EVERYTHING
     # --------------------------------------------------------
 
-    state[
-        "user_feedback"
-    ] = user_query
-
-    state[
-        "conversation_history"
-    ].append({
-        "role": "user",
-        "message": user_query
-    })
-
-    # --------------------------------------------------------
-    # RE-RANK
-    # --------------------------------------------------------
-
-    state = search_resumes(
-        state
-    )
-
-    state = rank_candidates(
-        state
-    )
-
-    state = generate_report(
-        state
+    print_header(
+        "STARTING RESUME MATCHING AGENT"
     )
 
     print(
-        "\n========== REQUIREMENTS UPDATED =========="
+        "\nStarting MCP filesystem server..."
     )
 
-    print(
-        "\nPrevious Requirements:"
-    )
+    server_params = get_server_params()
 
-    print(
-        old_requirements
-    )
+    try:
 
-    print(
-        "\nUpdated Requirements:"
-    )
+        async with stdio_client(
+            server_params
+        ) as (
+            read_stream,
+            write_stream
+        ):
 
-    print(
-        state["job_requirements"]
-    )
+            async with ClientSession(
+                read_stream,
+                write_stream
+            ) as session:
 
-    print(
-        "\nCandidates have been re-ranked "
-        "based on the updated requirements."
-    )
+                print(
+                    "Initializing MCP connection..."
+                )
 
-    return state
+                await session.initialize()
 
+                print(
+                    "MCP initialized successfully."
+                )
 
-# ============================================================
-# NATURAL LANGUAGE QUERY HANDLER
-# ============================================================
+                # ------------------------------------------------
+                # MCP INFORMATION
+                # ------------------------------------------------
 
-def handle_natural_language(
-    state,
-    query
-):
+                await show_mcp_information(
+                    session
+                )
 
-    query_lower = query.lower()
+                # ------------------------------------------------
+                # JOB DESCRIPTION
+                # ------------------------------------------------
 
-    # --------------------------------------------------------
-    # COMPARE
-    # --------------------------------------------------------
+                job_description = (
+                    get_job_description()
+                )
 
-    if (
-        "compare" in query_lower
-        or "side by side" in query_lower
-    ):
+                if not job_description.strip():
 
-        compare_candidates(
-            state[
-                "candidate_shortlist"
-            ]
+                    print_error(
+                        "Job description is empty."
+                    )
+
+                    return
+
+                # ------------------------------------------------
+                # PARSE JD
+                # ------------------------------------------------
+
+                print_header(
+                    "RESUME MATCHING AGENT"
+                )
+
+                print(
+                    "\n[1] Parsing Job Description..."
+                )
+
+                requirements = (
+                    extract_requirements(
+                        job_description
+                    )
+                )
+
+                print(
+                    "Requirements extracted:"
+                )
+
+                print(
+                    json.dumps(
+                        requirements,
+                        indent=2
+                    )
+                )
+
+                # ------------------------------------------------
+                # RETRIEVE RESUMES
+                # ------------------------------------------------
+
+                print(
+                    "\n[2] Retrieving resumes "
+                    "through MCP..."
+                )
+
+                candidates = (
+                    await retrieve_resumes(
+                        session
+                    )
+                )
+
+                if not candidates:
+
+                    print_error(
+                        "No resumes were retrieved."
+                    )
+
+                    return
+
+                # ------------------------------------------------
+                # RANK
+                # ------------------------------------------------
+
+                print(
+                    "\n[3] Ranking candidates..."
+                )
+
+                ranked = rank_candidates(
+                    candidates,
+                    requirements
+                )
+
+                print(
+                    "Candidates ranked successfully."
+                )
+
+                # ------------------------------------------------
+                # FINAL RESULTS
+                # ------------------------------------------------
+
+                print(
+                    "\n[4] Generating final "
+                    "recommendations..."
+                )
+
+                display_results(
+                    ranked,
+                    requirements
+                )
+
+                print()
+                print(
+                    "=" * 60
+                )
+
+                print(
+                    "          PROCESS COMPLETE"
+                )
+
+                print(
+                    "=" * 60
+                )
+
+    except Exception as e:
+
+        print_error(
+            f"MCP/Agent error: {e}"
         )
 
-        return state
-
-    # --------------------------------------------------------
-    # INTERVIEW
-    # --------------------------------------------------------
-
-    if (
-        "interview" in query_lower
-        or "questions" in query_lower
-    ):
-
-        if state[
-            "candidate_shortlist"
-        ]:
-
-            generate_interview_questions(
-                state[
-                    "candidate_shortlist"
-                ][0]
-            )
-
-        return state
-
-    # --------------------------------------------------------
-    # WHY RANKED
-    # --------------------------------------------------------
-
-    if (
-        "why" in query_lower
-        and "rank" in query_lower
-    ):
-
-        explain_ranking(
-            state[
-                "candidate_shortlist"
-            ]
-        )
-
-        return state
-
-    # --------------------------------------------------------
-    # SHOW TOP
-    # --------------------------------------------------------
-
-    if (
-        "top candidates" in query_lower
-        or "show candidates" in query_lower
-        or "shortlist" in query_lower
-    ):
-
-        show_top_candidates(
-            state
-        )
-
-        return state
-
-    # --------------------------------------------------------
-    # FINAL RECOMMENDATION
-    # --------------------------------------------------------
-
-    if (
-        "hire" in query_lower
-        or "recommendation" in query_lower
-        or "final decision" in query_lower
-    ):
-
-        multi_round_screening(
-            state
-        )
-
-        show_final_recommendations(
-            state
-        )
-
-        return state
-
-    # --------------------------------------------------------
-    # REFINEMENT
-    # --------------------------------------------------------
-
-    return refine_requirements(
-        state,
-        query
-    )
-
-
-# ============================================================
-# SHOW TOP CANDIDATES
-# ============================================================
-
-def show_top_candidates(
-    state
-):
-
-    print(
-        "\n========== TOP CANDIDATES =========="
-    )
-
-    for index, candidate in enumerate(
-        state[
-            "candidate_shortlist"
-        ][:10],
-        start=1
-    ):
-
+        print()
         print(
-            f"\n{index}. "
-            f"{candidate['candidate_name']}"
+            "Check that:"
         )
 
         print(
-            f"   Match Score: "
-            f"{candidate['match_score']}%"
+            f"  1. {SERVER_FILE.name} exists"
         )
 
         print(
-            f"   Experience: "
-            f"{candidate['experience_years']} years"
+            "  2. filesystem_mcp_server.py "
+            "does not print to stdout"
         )
 
         print(
-            f"   Matched Skills: "
-            f"{candidate['matched_skills']}"
+            "  3. filesystem_mcp_server.py "
+            "uses server.run('stdio')"
         )
 
         print(
-            f"   Gaps: "
-            f"{candidate.get('gaps', [])}"
-        )
-
-
-# ============================================================
-# SHOW FINAL RECOMMENDATIONS
-# ============================================================
-
-def show_final_recommendations(
-    state
-):
-
-    print(
-        "\n========== FINAL RECOMMENDATIONS =========="
-    )
-
-    for recommendation in state[
-        "final_recommendations"
-    ]:
-
-        print(
-            f"\nCandidate: "
-            f"{recommendation['candidate_name']}"
+            "  4. Resume folder contains files"
         )
 
         print(
-            f"Match Score: "
-            f"{recommendation['match_score']}%"
-        )
-
-        print(
-            f"Recommendation: "
-            f"{recommendation['recommendation']}"
-        )
-
-        print(
-            f"Strengths: "
-            f"{recommendation['strengths']}"
-        )
-
-        print(
-            f"Gaps: "
-            f"{recommendation['gaps']}"
+            "  5. pypdf works inside this .venv"
         )
 
 
 # ============================================================
-# CONVERSATIONAL INTERFACE
-# ============================================================
-
-def conversational_loop(
-    state
-):
-
-    print(
-        "\n======================================"
-    )
-
-    print(
-        "       CONVERSATIONAL AGENT"
-    )
-
-    print(
-        "======================================"
-    )
-
-    print(
-        "\nYou can use natural language."
-    )
-
-    print(
-        '\nExample: "Find candidates with Java and 5+ years experience"'
-    )
-
-    print(
-        'Example: "Compare the top 3 candidates"'
-    )
-
-    print(
-        'Example: "Why did the top candidate rank higher?"'
-    )
-
-    print(
-        'Example: "Generate interview questions"'
-    )
-
-    print(
-        'Example: "Give final hire recommendation"'
-    )
-
-    print(
-        '\nType "exit" to quit.'
-    )
-
-    while True:
-
-        query = input(
-            "\nYou: "
-        ).strip()
-
-        if not query:
-
-            continue
-
-        if query.lower() in [
-            "exit",
-            "quit",
-            "5"
-        ]:
-
-            print(
-                "\nAgent: Goodbye!"
-            )
-
-            break
-
-        handle_natural_language(
-            state,
-            query
-        )
-
-
-# ============================================================
-# BUILD LANGGRAPH
-# ============================================================
-
-workflow = StateGraph(
-    AgentState
-)
-
-workflow.add_node(
-    "parse_jd",
-    parse_jd
-)
-
-workflow.add_node(
-    "extract_requirements",
-    extract_requirements
-)
-
-workflow.add_node(
-    "search_resumes",
-    search_resumes
-)
-
-workflow.add_node(
-    "rank_candidates",
-    rank_candidates
-)
-
-workflow.add_node(
-    "generate_report",
-    generate_report
-)
-
-workflow.add_node(
-    "human_feedback",
-    human_feedback
-)
-
-
-# ============================================================
-# GRAPH EDGES
-# ============================================================
-
-workflow.add_edge(
-    START,
-    "parse_jd"
-)
-
-workflow.add_edge(
-    "parse_jd",
-    "extract_requirements"
-)
-
-workflow.add_edge(
-    "extract_requirements",
-    "search_resumes"
-)
-
-workflow.add_edge(
-    "search_resumes",
-    "rank_candidates"
-)
-
-workflow.add_edge(
-    "rank_candidates",
-    "generate_report"
-)
-
-workflow.add_edge(
-    "generate_report",
-    "human_feedback"
-)
-
-workflow.add_edge(
-    "human_feedback",
-    END
-)
-
-
-# ============================================================
-# COMPILE AGENT
-# ============================================================
-
-agent = workflow.compile()
-
-
-# ============================================================
-# TEST AGENT
+# ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
 
-    print(
-        "\n======================================"
-    )
+    try:
 
-    print(
-        "       RESUME MATCHING AGENT"
-    )
+        asyncio.run(main())
 
-    print(
-        "======================================"
-    )
-
-    job_description = """
-    Software Test Engineer with 3+ years of experience.
-
-    Required skills:
-    Java, Selenium WebDriver, TestNG, Maven and Jenkins.
-
-    Strong experience in automation testing,
-    manual testing, regression testing,
-    functional testing and integration testing.
-
-    Experience working in Agile Scrum environments
-    is preferred.
-    """
-
-    initial_state = {
-        "conversation_history": [],
-        "job_description": job_description,
-        "job_requirements": {},
-        "candidate_shortlist": [],
-        "candidate_reasoning": {},
-        "user_feedback": "",
-        "screening_round": 0,
-        "final_recommendations": []
-    }
-
-    # --------------------------------------------------------
-    # RUN LANGGRAPH
-    # --------------------------------------------------------
-
-    final_state = agent.invoke(
-        initial_state
-    )
-
-    # --------------------------------------------------------
-    # MULTI-ROUND SCREENING
-    # --------------------------------------------------------
-
-    final_state = multi_round_screening(
-        final_state
-    )
-
-    print(
-        "\n======================================"
-    )
-
-    print(
-        "       AGENT EXECUTION COMPLETE"
-    )
-
-    print(
-        "======================================"
-    )
-
-    # --------------------------------------------------------
-    # FINAL REQUIREMENTS
-    # --------------------------------------------------------
-
-    print(
-        "\nFinal Requirements:"
-    )
-
-    print(
-        final_state[
-            "job_requirements"
-        ]
-    )
-
-    # --------------------------------------------------------
-    # TOP CANDIDATES
-    # --------------------------------------------------------
-
-    show_top_candidates(
-        final_state
-    )
-
-    # --------------------------------------------------------
-    # REASONING
-    # --------------------------------------------------------
-
-    print(
-        "\n========== CANDIDATE REASONING =========="
-    )
-
-    for candidate in final_state[
-        "candidate_shortlist"
-    ][:10]:
-
-        candidate_id = candidate.get(
-            "candidate_id"
-        )
-
-        reasoning = final_state[
-            "candidate_reasoning"
-        ].get(
-            candidate_id,
-            "No reasoning available."
-        )
+    except KeyboardInterrupt:
 
         print(
-            f"\n{candidate['candidate_name']}:"
+            "\n\nProcess stopped by user."
         )
-
-        print(
-            reasoning
-        )
-
-    # --------------------------------------------------------
-    # FINAL RECOMMENDATIONS
-    # --------------------------------------------------------
-
-    show_final_recommendations(
-        final_state
-    )
-
-    # --------------------------------------------------------
-    # START CONVERSATIONAL INTERFACE
-    # --------------------------------------------------------
-
-    conversational_loop(
-        final_state
-    )

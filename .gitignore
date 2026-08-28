@@ -1,16 +1,41 @@
-__pycache__/
-*.pyc
+# Python virtual environment
 .venv/
 venv/
 env/
-.env
 
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment variables / secrets
+.env
+.env.*
+
+# IDE
 .vscode/
 .idea/
 
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
 *.log
 
-chroma/
+# Python testing/cache
+.pytest_cache/
+.mypy_cache/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Build files
+build/
+dist/
+*.egg-info/
+# Project-specific generated files
 chroma_db/
-vector_db/
-data/chroma/
+*.crdownload
+server_error.txt
